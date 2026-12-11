@@ -18,73 +18,33 @@ import json
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(HERE, "icons")
 
-def _steam_roots():
-    """依次返回可能的 Steam 根目录。"""
-    roots = []
-
-    # 1) 环境变量直接指定 pck
-    env = os.environ.get("LBAL_PCK")
-    if env and os.path.isfile(env):
-        yield ("__pck__", env)
-
-    # 2) 本地 config.json 里的 pck
-    cfg_path = os.path.join(HERE, "config.json")
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, encoding="utf-8") as f:
-                cfg = json.load(f)
-            p = (cfg.get("pck") or "").strip()
-            if p and os.path.isfile(p):
-                yield ("__pck__", p)
-        except Exception:
-            pass
-
-    # 3) 注册表里的 Steam 安装路径
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
-            p = winreg.QueryValueEx(k, "SteamPath")[0]
-            if p:
-                roots.append(p.replace("/", "\\"))
-    except Exception:
-        pass
-
-    # 4) 常见安装位置
-    roots += [
-        r"C:\Program Files (x86)\Steam",
-        r"C:\Program Files\Steam",
-        r"D:\Steam",
-        r"D:\SteamLibrary",
-        r"E:\Steam",
-        r"E:\SteamLibrary",
-        r"F:\SteamLibrary",
-    ]
-    for r in roots:
-        yield ("__root__", r)
+PCK_CANDIDATES = [
+    r"D:\Software\Steam\steam\steamapps\common\Luck be a Landlord\Luck be a Landlord.pck",
+]
 
 
 def find_pck():
-    """找游戏 pck：环境变量 → config.json → Steam 注册表/库目录 → 常见路径。"""
-    import re
-    for kind, value in _steam_roots():
-        if kind == "__pck__":
-            return value
-        root = value
-        candidates = [os.path.join(root, "steamapps", "common",
-                                   "Luck be a Landlord", "Luck be a Landlord.pck")]
-        vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
-        if os.path.isfile(vdf):
-            try:
-                txt = open(vdf, encoding="utf-8", errors="ignore").read()
-                for m in re.finditer(r'"path"\s+"([^"]+)"', txt):
-                    lib = m.group(1).replace("\\\\", "\\")
-                    candidates.append(os.path.join(lib, "steamapps", "common",
-                                                   "Luck be a Landlord", "Luck be a Landlord.pck"))
-            except Exception:
-                pass
-        for c in candidates:
-            if os.path.isfile(c):
-                return c
+    for p in PCK_CANDIDATES:
+        if os.path.isfile(p):
+            return p
+    # 退而求其次：从 Steam 安装目录猜
+    for base in (r"C:\Program Files (x86)\Steam", r"D:\Steam", r"D:\SteamLibrary"):
+        p = os.path.join(base, "steamapps", "common", "Luck be a Landlord", "Luck be a Landlord.pck")
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _resolve_name(name, index):
+    """图标名容错：protractor_essence_d → protractor_essence。"""
+    if name in index:
+        return name
+    parts = str(name).split("_")
+    while len(parts) > 1:
+        parts.pop()
+        cand = "_".join(parts)
+        if cand in index:
+            return cand
     return None
 
 
@@ -144,6 +104,14 @@ class IconStore:
         target = os.path.join(CACHE_DIR, f"{name}.png")
         if os.path.isfile(target):
             return target
+        self._load_index()
+        resolved = _resolve_name(name, self._index)
+        if resolved and resolved != name:
+            alt = os.path.join(CACHE_DIR, f"{resolved}.png")
+            if os.path.isfile(alt):
+                return alt
+            name = resolved
+            target = os.path.join(CACHE_DIR, f"{name}.png")
         raw = self._webp_bytes(name)
         if not raw:
             return None

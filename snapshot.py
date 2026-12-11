@@ -180,6 +180,15 @@ def save_live(st):
     ts = st.get("run_timestamp")
     if not ts:
         return
+    # 游戏结算后会把存档重置成空局；不要用这种空状态覆盖掉本局有价值的快照
+    if not st.get("slots"):
+        old_path = os.path.join(LIVE_DIR, f"{ts}.json")
+        try:
+            old = json.load(open(old_path, encoding="utf-8"))
+            if old.get("slots"):
+                return          # 已有有效快照，忽略这次空状态
+        except (OSError, ValueError):
+            pass
     try:
         os.makedirs(LIVE_DIR, exist_ok=True)
         tmp = os.path.join(LIVE_DIR, f"{ts}.json.tmp")

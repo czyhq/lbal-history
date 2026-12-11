@@ -523,7 +523,15 @@ class Panel:
             return
         left = tk.Frame(self.hist_frame, bg=self.BG)
         left.pack(side="left", fill="y", padx=(10, 10), pady=8)
-        self.hist_list = left          # 复用这个属性名指向左侧容器
+
+        self.list_canvas = tk.Canvas(left, bg=self.BG, highlightthickness=0,
+                                     bd=0, width=120)
+        self.list_canvas.pack(side="left", fill="y", expand=False)
+        self.hist_list = tk.Frame(self.list_canvas, bg=self.BG)
+        self._list_win = self.list_canvas.create_window((0, 0), window=self.hist_list,
+                                                        anchor="nw")
+        self.hist_list.bind("<Configure>", lambda e: self.list_canvas.configure(
+            scrollregion=self.list_canvas.bbox("all")))
         self._hist_labels = []
 
         right = tk.Frame(self.hist_frame, bg=self.BG)
@@ -536,13 +544,38 @@ class Panel:
         self._hist_win = self.hist_canvas.create_window((0, 0), window=self.hist_detail, anchor="nw")
         self.hist_detail.bind("<Configure>", self._on_detail_resize)
         self.hist_canvas.bind("<Configure>", self._on_canvas_resize)
-        self.hist_canvas.bind_all("<MouseWheel>", self._on_wheel, add="+")
+        self.root.bind("<MouseWheel>", self._on_wheel_any, add="+")
 
     def _on_detail_resize(self, _e=None):
         self.hist_canvas.configure(scrollregion=self.hist_canvas.bbox("all"))
 
     def _on_canvas_resize(self, e):
         self.hist_canvas.itemconfigure(self._hist_win, width=e.width)
+
+    def _in_region(self, w, canvas, inner):
+        while w is not None:
+            if w is canvas or w is inner:
+                return True
+            if w is self.hist_frame:
+                return False
+            w = getattr(w, "master", None)
+        return False
+
+    def _on_wheel_any(self, e):
+        if self._view != "history":
+            return
+        step = int(-1 * (e.delta / 120))
+        try:
+            if self._in_region(e.widget, self.list_canvas, self.hist_list):
+                # 内容比可视区域短时，不滚动（避免滚进虚空）
+                if self.hist_list.winfo_height() > self.list_canvas.winfo_height():
+                    self.list_canvas.yview_scroll(step, "units")
+                return
+            if self._in_region(e.widget, self.hist_canvas, self.hist_detail):
+                if self.hist_detail.winfo_height() > self.hist_canvas.winfo_height():
+                    self.hist_canvas.yview_scroll(step, "units")
+        except Exception:
+            pass
 
     def _on_wheel(self, e):
         if self._view != "history":
@@ -564,6 +597,7 @@ class Panel:
         live = snapshot.live_state(self.user_dir) if self.user_dir else None
         self._live_ts = live.get("run_timestamp") if live else None
         self._live_run = live.get("total_runs") if live else None
+        self._live_has_slots = bool((live or {}).get("slots"))
 
         # 存档里的 run 序号包含 demo/未计入统计的局，显示时按游戏统计对齐
         self._run_offset = max(0, (self._live_run or 0) - (self._stats_total or 0))
@@ -581,9 +615,7 @@ class Panel:
         self._hist_rows = rows
         self._hist_labels = []
         for i, r in enumerate(rows):
-            in_prog = r.get("_in_progress") or (self._live_ts and
-                                                r.get("ts") == self._live_ts and
-                                                r.get("run") == self._live_run)
+            in_prog = self._is_live_run(r)
             res = r.get("result")
             run_no = r.get("run")
             shown = (run_no - self._run_offset) if run_no is not None else None
@@ -612,8 +644,7 @@ class Panel:
         self._endless_rec = self._hist_rows[idx]
         for i, lb in enumerate(self._hist_labels):
             r = self._hist_rows[i] if i < len(self._hist_rows) else {}
-            in_prog = r.get("_in_progress") or (
-                self._live_ts and r.get("ts") == self._live_ts and r.get("run") == self._live_run)
+            in_prog = self._is_live_run(r)
             if in_prog:
                 color = self.ACCENT
             else:
@@ -668,8 +699,7 @@ class Panel:
         head = tk.Frame(self.hist_detail, bg=self.BG)
         head.pack(fill="x")
         res = rec.get("result")
-        in_prog = rec.get("_in_progress") or (
-            self._live_ts and rec.get("ts") == self._live_ts and rec.get("run") == self._live_run)
+        in_prog = self._is_live_run(rec)
         if in_prog:
             label = "进行中"
         else:
@@ -771,6 +801,59 @@ class Panel:
         except Exception:
             lbl.config(text=text)
 
+    def _state_path(self):
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+
+    def _load_state(self):
+        try:
+            with open(self._state_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self, data):
+        try:
+            with open(self._state_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def _sync_stats(self, played, won):
+        """游戏统计每涨一局，就做一次对账（日志可能没写结局）。"""
+        if played is None:
+            return
+        st = self._load_state()
+        base = st.get("stats") or {}
+        bp, bw = base.get("played"), base.get("won")
+        if bp is None or bw is None:
+            st["stats"] = {"played": played, "won": won}
+            self._save_state(st)
+            return
+        if played > bp:
+            self._reconcile_missing_runs(played, won, bp, bw)
+
+    def _log_recent(self, rec, seconds=180):
+        """这局的日志最近还在写吗（用来区分"进行中"和"已中断"）。"""
+        ts = rec.get("started_at") or rec.get("ts")
+        if not ts or not self.user_dir:
+            return False
+        log = os.path.join(self.user_dir, "run_logs", f"{ts}.log")
+        try:
+            return (time.time() - os.path.getmtime(log)) < seconds
+        except OSError:
+            return False
+
+    def _is_live_run(self, rec):
+        """这一局是否还在进行：结果为空 + 存档就是这局 + 存档里有盘面。"""
+        if not rec or rec.get("result"):
+            return False
+        if not getattr(self, "_live_has_slots", False):
+            return False
+        ts = rec.get("started_at") or rec.get("ts")
+        if ts is not None and self._live_ts is not None and int(ts) != int(self._live_ts):
+            return False
+        return rec.get("run") == self._live_run
+
     def _rate_color(self, v):
         if v is None:
             return self.FG
@@ -825,6 +908,38 @@ class Panel:
             self._live_sig = sig
             snapshot.save_live(st)
 
+        # 兜底②：这局日志已经停写（>90 秒没更新），但历史里还没有 → 补记录
+        run_no2 = st.get("total_runs")
+        if run_no2 and ts:
+            rows2 = snapshot.load_history()
+            # 记录不存在，或存在但还没结算，都要处理
+            need = True
+            for r2 in rows2:
+                if r2.get("run") == run_no2 and r2.get("result") is not None:
+                    need = False
+                    break
+            if need:
+                log2 = os.path.join(self.user_dir, "run_logs", f"{ts}.log")
+                try:
+                    age = time.time() - os.path.getmtime(log2) if os.path.exists(log2) else 0
+                    size = os.path.getsize(log2) if os.path.exists(log2) else 0
+                except OSError:
+                    age, size = 0, 0
+                # 必须同时满足：日志有内容 + 已停写 30 秒 + 存档盘面清空（真的回主菜单了）
+                # 只停写不算，因为局内思考也可能停写
+                # 盘面清空 = 这局已作废；只留 3 秒缓冲，避免读到写一半的存档
+                stopped = size > 2000 and age > 3 and not st.get("slots")
+                if stopped:
+                    self._finalize(ts, st, run_no=run_no2)
+                    # 日志已停写且没有 VICTORY → 按失败记（赢了一定会写 VICTORY）
+                    rows3 = snapshot.load_history()
+                    for r3 in rows3:
+                        if r3.get("run") == run_no2 and r3.get("result") is None:
+                            r3["result"] = "loss"
+                            r3["result_source"] = "inferred"
+                            snapshot.save_history(rows3)
+                            break
+
         # 兜底：这局日志已经写了结局，就别等下一局了
         run_no = st.get("total_runs")
         if run_no:
@@ -839,11 +954,9 @@ class Panel:
     def _recover_orphans(self):
         """面板上次被关时留下的 live 快照：只要不是当前局，就补记进历史。"""
         live_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live")
-        if not os.path.isdir(live_dir):
-            return
         rows = snapshot.load_history()
         known = {r.get("run") for r in rows}
-        for path in glob.glob(os.path.join(live_dir, "*.json")):
+        for path in (glob.glob(os.path.join(live_dir, "*.json")) if os.path.isdir(live_dir) else []):
             name = os.path.basename(path)[:-5]
             if not name.isdigit():
                 continue
@@ -856,6 +969,192 @@ class Panel:
                 continue
             live = snapshot.load_live(ts)
             self._finalize(ts, live, run_no=snap.get("run"))
+
+        # 按日志重建已有记录：牌库/物品/消除以日志为准（实时快照常常是开局状态）
+        rows = snapshot.load_history()
+        run_to_ts = {}
+        try:
+            for rr in collect(self.user_dir) if self.user_dir else []:
+                if rr.get("run") is not None:
+                    run_to_ts[rr["run"]] = rr.get("ts")
+        except Exception:
+            pass
+        rebuilt = 0
+        for r in rows:
+            ts = r.get("started_at") or r.get("ts") or run_to_ts.get(r.get("run"))
+            if not ts or not self.user_dir:
+                continue
+            log = os.path.join(self.user_dir, "run_logs", f"{ts}.log")
+            if not os.path.exists(log):
+                continue
+            snap = snapshot.log_snapshot(log)
+            if snap.get("result") in ("win", "loss") and r.get("result") is None:
+                r["result"] = snap["result"]
+            elif (snap.get("result") is None
+                  and r.get("run") == (snapshot.live_state(self.user_dir) or {}).get("total_runs")
+                  and r.get("result") is not None
+                  and r.get("result_source") == "stats"):
+                r["result"] = None          # 正在打的局被误判了，撤销
+                r.pop("result_source", None)
+            for k in ("items", "destroyed_symbols", "destroyed_items",
+                      "last_board", "spins", "coins"):
+                if snap.get(k):
+                    r[k] = snap[k]
+            if r.get("last_board"):
+                r["slots"] = self._slots_from_board(r["last_board"])
+            # 日志里没有的字段（移除/支付次数等）从当时的实时快照补
+            try:
+                live = snapshot.load_live(ts)
+            except Exception:
+                live = None
+            if live:
+                for k in ("removed_symbol_types", "times_rent_paid",
+                          "times_to_pay_rent", "rent_values", "current_floor",
+                          "taken", "endless_mode", "deck", "icon_data",
+                          "item_types", "destroyed_symbol_types",
+                          "coins", "spins", "passed"):
+                    if live.get(k) not in (None, "", [], {}):
+                        r[k] = live[k]
+            rebuilt += 1
+        if rebuilt:
+            snapshot.save_history(rows)
+
+        # 启动补账：面板没开着的这段时间里打完的局，用游戏统计 + 日志补成记录
+        self._reconcile_missing_runs()
+
+    def _reconcile_missing_runs(self, played=None, won=None, bp=None, bw=None):
+        """用游戏统计的增量，把"面板没看到"的局补进历史。"""
+        try:
+            stats_path = os.path.join(self.user_dir, "LBAL-Stats.save")
+            data = json.load(open(stats_path, encoding="utf-8"))
+        except (OSError, ValueError, AttributeError):
+            return
+        def _sum(key):
+            v = data.get(key) or []
+            return sum(x for x in v if isinstance(x, (int, float)))
+        if played is None:
+            played, won = _sum("total_games_played"), _sum("total_games_won")
+
+        st = self._load_state()
+        if bp is None or bw is None:
+            base = st.get("stats") or {}
+            bp, bw = base.get("played"), base.get("won")
+        if bp is None or bw is None:
+            st["stats"] = {"played": played, "won": won}
+            self._save_state(st)
+            return
+        dp, dw = played - bp, won - bw
+        if dp <= 0:
+            return
+
+        rows = snapshot.load_history()
+        known = {r.get("run") for r in rows}
+        live = snapshot.live_state(self.user_dir) or {}
+        live_run = live.get("total_runs")
+        live_active = bool(live.get("slots"))
+        active_run = live_run if live_active else None
+
+        wins = dw
+        changed = False
+        assigned = 0
+
+        # ① 历史里已有、但还没结算的局（按局号从新到旧）
+        pending = []
+        for r in rows:
+            if r.get("result") is not None:
+                continue
+            if active_run is not None and r.get("run") == active_run:
+                continue          # 这局确实还在打
+            ts = r.get("started_at") or r.get("ts")
+            log = os.path.join(self.user_dir, "run_logs", f"{ts}.log") if (ts and self.user_dir) else ""
+            try:
+                if not log:
+                    continue
+                age = time.time() - os.path.getmtime(log)
+                if 30 < age < 6 * 3600:      # 日志已停写（不是正在打），且不太旧
+                    pending.append(r)
+            except OSError:
+                continue
+        pending.sort(key=lambda r: r.get("run") or 0, reverse=True)
+        for r in pending[:dp]:
+            r["result"] = "win" if wins > 0 else "loss"
+            r["result_source"] = "stats"
+            if wins > 0:
+                wins -= 1
+            changed = True
+            assigned += 1
+            self._enrich_record(r)
+
+        # ② 还差的，从日志里新建记录（只取比已有记录更新的局）
+        remaining = dp - min(dp, len(pending))
+        if remaining > 0:
+            max_known = max([r for r in known if isinstance(r, int)] or [0])
+            cut = time.time() - 24 * 3600
+            cand = []
+            for path in glob.glob(os.path.join(self.user_dir, "run_logs", "*.log")):
+                try:
+                    if os.path.getmtime(path) < cut:
+                        continue
+                except OSError:
+                    continue
+                if time.time() - os.path.getmtime(path) < 90:
+                    continue            # 正在写 = 正在打，不能结算
+                snap = snapshot.log_snapshot(path)
+                run = snap.get("run")
+                if run is None or run in known or run <= max_known:
+                    continue
+                if active_run is not None and run == active_run:
+                    continue
+                cand.append((run, snap))
+            cand.sort(key=lambda x: x[0])
+            for run, snap in cand[:remaining]:
+                rec = dict(snap)
+                rec["run"] = run
+                rec["result"] = "win" if wins > 0 else "loss"
+                rec["result_source"] = "stats"
+                if wins > 0:
+                    wins -= 1
+                if rec.get("last_board"):
+                    rec["slots"] = self._slots_from_board(rec["last_board"])
+                self._enrich_record(rec)
+                rows.append(rec)
+                known.add(run)
+                changed = True
+                assigned += 1
+
+        if changed:
+            rows.sort(key=lambda r: r.get("run") or 0)
+            snapshot.save_history(rows)
+        # 只把处理过的局计入基线；没处理的（比如日志还在写）下次继续重试
+        st["stats"] = {"played": bp + assigned, "won": bw + (dw - wins)}
+        self._save_state(st)
+
+    def _enrich_record(self, r):
+        """给一条记录补全数据：日志（物品/消除/盘面）+ 实时快照（牌库/支付次数等）。"""
+        ts = r.get("started_at") or r.get("ts")
+        if not ts or not self.user_dir:
+            return
+        log = os.path.join(self.user_dir, "run_logs", f"{ts}.log")
+        if os.path.exists(log):
+            snap = snapshot.log_snapshot(log)
+            for k in ("items", "destroyed_symbols", "destroyed_items",
+                      "last_board", "spins", "coins", "destroyed_symbol_types"):
+                if snap.get(k):
+                    r[k] = snap[k]
+            if r.get("last_board"):
+                r["slots"] = self._slots_from_board(r["last_board"])
+        try:
+            live = snapshot.load_live(ts)
+        except Exception:
+            live = None
+        if live:
+            for k in ("deck", "icon_data", "item_types", "times_rent_paid",
+                      "times_to_pay_rent", "rent_values", "current_floor",
+                      "removed_symbol_types", "taken", "endless_mode",
+                      "passed", "coins", "spins"):
+                v = live.get(k)
+                if v not in (None, "", [], {}):
+                    r[k] = v
 
     def _finalize(self, ts, live, run_no=None):
         """把某一局写进历史：日志打底 + 当时的实时快照补齐。"""
@@ -873,13 +1172,62 @@ class Panel:
         rec["run"] = run_no if run_no is not None else rec.get("run")
         if rec["run"] is None:
             return  # 连局号都没有（空日志），没法归位，直接跳过
+        # 优先用磁盘上的快照（它可能比内存里的这份更完整，含 removed_symbol_types）
+        try:
+            disk_live = snapshot.load_live(ts)
+            if disk_live:
+                merged = dict(disk_live)
+                merged.update({k: v for k, v in (live or {}).items() if v not in (None, "", [], {})})
+                live = merged
+        except Exception:
+            pass
+        LIVE_KEYS = ("times_rent_paid", "times_to_pay_rent", "rent_values",
+                     "current_floor", "coins", "spins", "deck", "icon_data",
+                     "item_types", "destroyed_symbol_types", "removed_symbol_types",
+                     "taken", "endless_mode", "doing_boss_fight", "passed",
+                     "queued_symbols", "queued_items")
         if live:
-            rec.update({k: v for k, v in live.items() if v})
-            rec["source"] = "live"
+            # 日志里没有的字段一律用实时快照；实时字段强制覆盖（不要用旧值）
+            for k, v in live.items():
+                if k == "slots":
+                    continue
+                if v not in (None, "", [], {}):
+                    rec.setdefault(k, v)
+            for k in LIVE_KEYS:
+                v = live.get(k)
+                if v not in (None, "", [], {}):
+                    rec[k] = v
+            rec["source"] = "log+live"
         else:
             rec["source"] = "log"
+        # 牌库以日志终局盘面为准
+        if rec.get("last_board"):
+            rec["slots"] = self._slots_from_board(rec["last_board"])
+
+        # 日志已停写、且没有 VICTORY → 判负（赢了一定会写 VICTORY）
+        if rec.get("result") is None and os.path.exists(log):
+            try:
+                stopped = (time.time() - os.path.getmtime(log)) > 3
+            except OSError:
+                stopped = False
+            # 还要确认这局确实不在进行中（否则局内思考 30 秒会被误判）
+            try:
+                cur = snapshot.live_state(self.user_dir) or {}
+            except Exception:
+                cur = {}
+            idle = (cur.get("run_timestamp") != ts) or (not cur.get("slots"))
+            if stopped and idle:
+                rec["result"] = "loss"
+                rec["result_source"] = "inferred"
+
         rows = snapshot.load_history()
-        if any(r.get("run") == rec["run"] for r in rows):
+        idx = next((i for i, r in enumerate(rows) if r.get("run") == rec["run"]), None)
+        if idx is not None:
+            old_rec = rows[idx]
+            if old_rec.get("result") is None and rec.get("result") is not None:
+                rec["started_at"] = old_rec.get("started_at") or old_rec.get("ts") or rec.get("started_at")
+                rows[idx] = rec
+                snapshot.save_history(rows)
             return
         rows.append(rec)
         rows.sort(key=lambda r: r.get("run") or 0)
@@ -910,6 +1258,10 @@ class Panel:
                 s["win_rate"] = totals[1] / totals[0]
 
         self._stats_total = s.get("total")
+        try:
+            self._sync_stats(s.get("total"), s.get("wins"))
+        except Exception:
+            pass
         self._set_text(self.lbl_total, str(s["total"]))
         self._set_text(self.lbl_wins, str(s["wins"]))
         rate_txt = fmt_pct(s["win_rate"])
@@ -1023,7 +1375,57 @@ class Panel:
             return mm.group(1).strip(), num
         return str(token).strip(), None
 
+    def _slots_from_board(self, rows):
+        """把日志里的 4×5 盘面转成 slots（带计数器）。"""
+        out = []
+        for row in rows or []:
+            for tok in str(row).strip().strip("[]").split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                nm, num = self._split_counter(tok)
+                out.append({"type": nm or "empty", "counter": num})
+        return out
+
+    @staticmethod
+    def _ordered_seq(names):
+        """统一排序：empty 最前（有才排）→ dud → 其余按出现顺序。"""
+        from collections import Counter as _C
+        cnt = _C(names)
+        order = {}
+        for i, n in enumerate(names):
+            order.setdefault(n, i)
+        seq = []
+        if "empty" in cnt:
+            seq += ["empty"] * cnt.pop("empty")
+        if "dud" in cnt:
+            seq += ["dud"] * cnt.pop("dud")
+        for n in sorted(cnt, key=lambda x: order.get(x, 0)):
+            seq += [n] * cnt[n]
+        return seq
+
     def _symbol_block(self, parent, rec):
+        # 1) 优先用牌库 deck：口径和游戏内统计页一致（含不在场上的符号）
+        deck = [n for n in (rec.get("deck") or []) if n and n != "empty"]
+        if deck:
+            # 原样按 deck 顺序；不足 20 个时用空位补足（空位排最前）
+            seq = list(deck)
+            pad = 20 - len(seq)
+            if pad > 0:
+                seq = ["empty"] * pad + seq
+
+            counters = {}
+            for sl in rec.get("slots") or []:
+                t = sl.get("type")
+                if t and sl.get("counter") is not None:
+                    counters.setdefault(t, sl["counter"])
+
+            title_n = len(deck)
+            tk.Label(parent, text="符号（%d）" % title_n, font=self.d_sub,
+                     bg=self.BG, fg=self.DIM, anchor="w").pack(fill="x", padx=12, pady=(6, 0))
+            self._icon_grid(parent, seq, per_row=10, counters=counters)
+            return
+
         slots = rec.get("slots") or []
         if slots:
             board = {}
@@ -1037,36 +1439,26 @@ class Panel:
                 nm, _ = self._split_counter(str(t))
                 taken_order.setdefault(nm, i)
 
-            counts = {}
-            first_slot = {}
-            for i, sl in enumerate(slots):
-                nm = sl.get("type") or "empty"
-                counts[nm] = counts.get(nm, 0) + 1
-                first_slot.setdefault(nm, i)
-
-            def key(n):
-                if n == "empty":
-                    return (0, 0)
-                if n == "dud":
-                    return (1, 0)
-                if n in taken_order:
-                    return (3, taken_order[n])
-                return (2, first_slot.get(n, 0))
-
-            ordered = sorted(counts.keys(), key=key)
-            names = [n for n in ordered for _ in range(counts[n])]
+            raw = [sl.get("type") or "empty" for sl in slots]
+            names = self._ordered_seq(raw)
 
             tk.Label(parent, text="符号（%d）" % len(slots), font=self.d_sub,
                      bg=self.BG, fg=self.DIM, anchor="w").pack(fill="x", padx=12, pady=(6, 0))
             self._icon_grid(parent, names, per_row=10, counters=board)
             return
 
-        # 没有实时槽位时，退回日志盘面
-        board = [self._split_counter(t)[0] for t in self._board_names(rec.get("last_board"))]
-        if board:
-            tk.Label(parent, text="当前盘面（%d）" % len(board), font=self.d_sub,
+        # 没有实时槽位时，退回日志盘面（保留空位）
+        raw_board = []
+        for row in rec.get("last_board") or []:
+            for tok in str(row).strip().strip("[]").split(","):
+                tok = tok.strip()
+                if tok:
+                    raw_board.append(self._split_counter(tok)[0] or "empty")
+        if raw_board:
+            names = self._ordered_seq(raw_board)
+            tk.Label(parent, text="符号（%d）" % len(raw_board), font=self.d_sub,
                      bg=self.BG, fg=self.DIM, anchor="w").pack(fill="x", padx=12, pady=(6, 0))
-            self._icon_grid(parent, board, per_row=10)
+            self._icon_grid(parent, names, per_row=10)
             return
 
         names = rec.get("items") or []
@@ -1076,7 +1468,7 @@ class Panel:
             self._icon_grid(parent, names, per_row=10)
 
     def _icon_grid(self, parent, names, per_row=10, counters=None):
-        """数量在前 + 图标 + 计数器（和「符号」区块一致）。"""
+        """Canvas 绘制：图标固定在网格坐标，数字叠在上层，不参与排版。"""
         counters = counters or {}
         norm = []
         auto = {}
@@ -1093,25 +1485,36 @@ class Panel:
         first = {}
         for i, n in enumerate(norm):
             first.setdefault(n, i)
+        items = sorted(cnt.items(), key=lambda kv: first[kv[0]])
 
-        grid = tk.Frame(parent, bg=self.BG)
-        grid.pack(fill="x", padx=12, pady=(2, 6))
-        r = c = 0
-        for name, n in sorted(cnt.items(), key=lambda kv: first[kv[0]]):
-            cell = tk.Frame(grid, bg=self.BG)
-            cell.grid(row=r, column=c, padx=3, pady=3, sticky="s")
-            tk.Label(cell, text=str(n), font=self.d_small, bg=self.BG,
-                     fg=self.FG).pack(side="left")
+        CW, RH = 46, 32          # 单格宽 / 行高（图标 24 + 数字位 + 间距）
+        rows = (len(items) + per_row - 1) // per_row
+        width = per_row * CW + 12
+        height = max(rows, 1) * RH + 4
+
+        cv = tk.Canvas(parent, bg=self.BG, height=height, width=width,
+                       highlightthickness=0, bd=0)
+        cv.pack(fill="x", padx=12, pady=(2, 6))
+
+        font = self.d_small
+        for idx, (name, n) in enumerate(items):
+            r, c = divmod(idx, per_row)
+            x = 8 + c * CW + 16      # 每格左侧留出数字位
+            y = 2 + r * RH
             ph = self._slot_icon(name, merged.get(name))
             if ph:
-                tk.Label(cell, image=ph, bg=self.BG).pack(side="left")
+                cv.create_image(x, y, image=ph, anchor="nw")
             else:
-                tk.Label(cell, text=name[:4], font=self.d_small, bg=self.BG,
-                         fg=self.DIM).pack(side="left")
-            c += 1
-            if c >= per_row:
-                c = 0
-                r += 1
+                cv.create_text(x + 12, y + 12, text=name[:4], fill=self.DIM,
+                               font=font, anchor="center")
+            # 数字画在图标左侧，压在上一层；不占横向布局
+            txt = str(n)
+            tw = font.measure(txt)
+            tx = x - 2
+            cv.create_rectangle(tx - tw - 2, y + 2, tx + 1, y + 22,
+                                fill=self.BG, outline="")
+            cv.create_text(tx - 1, y + 12, text=txt, fill=self.FG,
+                           font=font, anchor="e")
 
     def _section(self, parent, title, names, counters=None):
         if not names:
