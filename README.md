@@ -1,5 +1,11 @@
 # 幸运房东历史记录
 
+
+> **接手/二次开发请先读**：
+> [`docs/开发说明.md`](docs/开发说明.md)（架构、数据格式、结算规则、字段取数）
+> 和 [`docs/自定义指南.md`](docs/自定义指南.md)（怎么改）。
+> 改代码前务必看「结算规则」一节，那是这个项目最容易出错的地方。
+
 ![latest release](https://img.shields.io/github/v/release/czyhq/lbal-history?label=release&color=orange)
 
 > **⚠️ 声明：本项目主要由 AI 生成。**
@@ -24,7 +30,7 @@
 
 **[⬇ 下载最新版本](https://github.com/czyhq/lbal-history/releases/latest)**
 
-在 Release 页面的 **Assets** 里下载 `lbal-history-v1.0.0.zip`（约 80 KB）。
+在 Release 页面的 **Assets** 里下载 `lbal-history-v1.0.1.zip`（约 90 KB）。
 
 
 下载后请先**右键 zip → 属性 → 勾选「解除锁定」**，再解压（原因见下文）。

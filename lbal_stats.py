@@ -722,12 +722,14 @@ class Panel:
         paid, tot = rec.get("times_rent_paid"), rec.get("times_to_pay_rent")
         txt = "支付次数 %s/%s" % (paid, tot) if (paid is not None and tot) else "支付次数 -"
         if paid is not None and tot:
+            idx = int(paid)
+            by_paid = RENT_SCHEDULE[idx] if 0 <= idx < len(RENT_SCHEDULE) else RENT_SCHEDULE[-1]
             rv = rec.get("rent_values") or []
+            nxt = by_paid
+            # rent_values 可能是结算后被重置的旧值，只有和支付次数吻合才采信
             if rv and isinstance(rv[0], (int, float)) and rv[0] > 0:
-                nxt = int(rv[0])
-            else:
-                idx = int(paid)
-                nxt = RENT_SCHEDULE[idx] if 0 <= idx < len(RENT_SCHEDULE) else RENT_SCHEDULE[-1]
+                if abs(int(rv[0]) - by_paid) <= max(5, by_paid * 0.2):
+                    nxt = int(rv[0])
             txt += "    下次租金: %s" % nxt
         tk.Label(info, text=txt, font=self.d_small, bg=self.BG, fg=self.DIM).pack(anchor="w")
 
@@ -1177,7 +1179,9 @@ class Panel:
             disk_live = snapshot.load_live(ts)
             if disk_live:
                 merged = dict(disk_live)
-                merged.update({k: v for k, v in (live or {}).items() if v not in (None, "", [], {})})
+                for k, v in (live or {}).items():
+                    if v not in (None, "", [], {}) and v != 0:
+                        merged[k] = v
                 live = merged
         except Exception:
             pass
@@ -1195,7 +1199,20 @@ class Panel:
                     rec.setdefault(k, v)
             for k in LIVE_KEYS:
                 v = live.get(k)
-                if v not in (None, "", [], {}):
+                if v in (None, "", [], {}):
+                    continue
+                old = rec.get(k)
+                if isinstance(v, (int, float)) and isinstance(old, (int, float)):
+                    rec[k] = max(old, v)          # 支付次数/金币/转数：取大，避免被重置的 0 覆盖
+                elif k == "rent_values":
+                    if isinstance(old, list) and old:
+                        pass                      # 已有租金序列，不覆盖（结算后可能是重置值）
+                    else:
+                        rec[k] = v
+                elif isinstance(v, list) and isinstance(old, list):
+                    if len(v) >= len(old):
+                        rec[k] = v
+                elif not old:
                     rec[k] = v
             rec["source"] = "log+live"
         else:
