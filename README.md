@@ -189,4 +189,4 @@ icons.py        从 pck 提取图标
 
 ## License
 
-MIT。游戏内容与商标归 TrampolineTales 所有，本项目与官方无关。
+本项目采用 [MIT 许可证](LICENSE)。
