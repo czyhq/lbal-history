@@ -1,5 +1,7 @@
 # 幸运房东历史记录
 
+![latest release](https://img.shields.io/github/v/release/czyhq/lbal-history?label=release&color=orange)
+
 > **⚠️ 声明：本项目主要由 AI 生成。**
 > 需求、测试与发布由作者完成，代码由 AI 编写，**未经专业安全审计**，使用前请自行检查。
 > 程序会读取你本机的游戏存档，但不会上传任何数据、不联网、不修改游戏文件。
@@ -17,6 +19,17 @@
 > 截图为演示数据
 
 ---
+
+## 下载
+
+**[⬇ 下载最新版本](https://github.com/czyhq/lbal-history/releases/latest)**
+
+在 Release 页面的 **Assets** 里下载 `lbal-history-v1.0.0.zip`（约 80 KB）。
+
+> 不要下 `Source code (zip)`——那是 GitHub 自动打包的源码快照，
+> 虽然内容相近，但正式发布包才是经过整理、附带启动脚本的版本。
+
+下载后请先**右键 zip → 属性 → 勾选「解除锁定」**，再解压（原因见下文）。
 
 ## 它能做什么
 
