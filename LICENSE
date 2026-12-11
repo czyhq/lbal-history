@@ -1,6 +1,6 @@
 ﻿MIT License
 
-Copyright (c) 2026 幸运房东历史记录 contributors
+Copyright (c) 2026 czyhq
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -19,12 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Game assets, trademarks and all content of "Luck be a Landlord" belong to
-TrampolineTales. This project is an unofficial, read-only companion tool and
-is not affiliated with or endorsed by the developer.
-
-发布包内的 app.ico / app.png 为自制占位图标，不包含游戏美术资源。
-运行 提取图标.py 会从用户本机的游戏文件中提取图标，仅生成本地文件。
